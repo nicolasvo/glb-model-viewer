@@ -176,6 +176,7 @@ async function loadFile(file) {
   objectUrl = URL.createObjectURL(file);
   const gltf = await loader.loadAsync(objectUrl);
 
+  unhighlight();
   if (root) scene.remove(root);
   root = gltf.scene;
   scene.add(root);
@@ -239,24 +240,29 @@ function applyVisibility() {
   }
 }
 
-// ---------- selection / highlight ----------
-function flashObject(target) {
+// ---------- hover highlight ----------
+// Highlight is hover-only: enter pink on mouseenter, always restored on
+// mouseleave. Originals are stored once per material so the pink can never
+// be captured as an "original" color and persist.
+const highlighted = new Map(); // material -> original emissive
+function matsOf(target) {
   const mats = new Set();
   target.traverse((o) => {
     if (o.isMesh) (Array.isArray(o.material) ? o.material : [o.material]).forEach((m) => mats.add(m));
   });
+  return mats;
+}
+function highlight(mats) {
+  unhighlight();
   for (const m of mats) {
     if (!m.emissive) continue;
-    const orig = m.emissive.clone();
+    if (!highlighted.has(m)) highlighted.set(m, m.emissive.clone());
     m.emissive.set(0xff00ff);
-    setTimeout(() => m.emissive.copy(orig), 700);
   }
 }
-function flashMaterial(m) {
-  if (!m.emissive) return;
-  const orig = m.emissive.clone();
-  m.emissive.set(0xff00ff);
-  setTimeout(() => m.emissive.copy(orig), 700);
+function unhighlight() {
+  for (const [m, orig] of highlighted) m.emissive.copy(orig);
+  highlighted.clear();
 }
 function selectObject(obj) {
   const row = rowByObject.get(obj);
@@ -266,7 +272,6 @@ function selectObject(obj) {
     row.classList.add('selected');
     row.scrollIntoView({ block: 'nearest' });
   }
-  flashObject(obj);
 }
 
 // click a part in the viewport to select it in the tree
@@ -320,6 +325,8 @@ function buildPartRow(obj, container) {
   row.appendChild(el('span', 'tag ' + kind, kind));
 
   const name = el('span', 'name', obj.name || '(unnamed)');
+  name.addEventListener('mouseenter', () => highlight(matsOf(obj)));
+  name.addEventListener('mouseleave', unhighlight);
   row.appendChild(name);
 
   const solo = el('button', 'solo', 'solo');
@@ -394,8 +401,9 @@ function buildMaterialRow(mat, container) {
   }
 
   const name = el('span', 'mat-name', mat.name || '(unnamed material)');
-  name.title = 'click to flash this material in the viewport';
-  name.addEventListener('click', () => flashMaterial(mat));
+  name.title = 'hover to highlight this material in the viewport';
+  name.addEventListener('mouseenter', () => highlight([mat]));
+  name.addEventListener('mouseleave', unhighlight);
   row.appendChild(name);
 
   if (mat.map) row.appendChild(el('span', 'meta', 'textured'));
