@@ -65,6 +65,19 @@
   .tag.bone { background: #5a2d4a; color: #e7a4cf; }
   .kids { margin-left: 14px; }
   .detail { margin-left: 30px; color: #8a8; white-space: pre; font-size: 11px; user-select: text; -webkit-user-select: text; }
+  /* history */
+  #history {
+    position: fixed; top: 210px; left: 10px; width: 240px; max-height: 45vh;
+    overflow: auto; padding: 8px 10px; display: none;
+  }
+  #history-title { color: #888; text-transform: uppercase; font-size: 10px; letter-spacing: 1px; margin-bottom: 4px; }
+  .hist-row { display: flex; align-items: center; gap: 6px; white-space: nowrap; }
+  .hist-row .hist-name { cursor: pointer; overflow: hidden; text-overflow: ellipsis; flex: 1; }
+  .hist-row .hist-name:hover { color: #fff; }
+  .hist-row.current .hist-name { color: #0f0; }
+  .hist-row .meta { color: #777; font-size: 10px; flex: none; }
+  .hist-row .del { background: none; border: none; color: #844; cursor: pointer; font: 12px monospace; flex: none; }
+  .hist-row .del:hover { color: #f66; }
   /* materials */
   .mat-row { display: flex; align-items: center; gap: 6px; margin: 2px 0; }
   .mat-row input[type=color] {
@@ -89,6 +102,10 @@
 </div>
 <button id="side-toggle">inspector ▸</button>
 <div id="side"></div>
+<div id="history" class="panel">
+  <div id="history-title">history</div>
+  <div id="history-list"></div>
+</div>
 
 <script type="module">
 import * as THREE from 'three';
@@ -170,7 +187,88 @@ let selectedRow = null;
 let objectUrl = null;
 const loader = new GLTFLoader();
 
-async function loadFile(file) {
+// ---------- persistence: survive refresh + history (IndexedDB) ----------
+// A page can't re-read files from disk by path after a refresh (browser
+// security), so the model bytes are stored in IndexedDB. Entries therefore
+// always reopen even if the original file moved; unreadable/missing records
+// are pruned from the history automatically.
+const LAST_KEY = 'glb-viewer-last';
+const HISTORY_MAX = 20;
+let db = null;
+let currentId = null;
+
+function openDb() {
+  return new Promise((res, rej) => {
+    const req = indexedDB.open('glb-viewer', 1);
+    req.onupgradeneeded = () => req.result.createObjectStore('models', { keyPath: 'id' });
+    req.onsuccess = () => res(req.result);
+    req.onerror = () => rej(req.error);
+  });
+}
+function idbReq(mode, fn) {
+  return new Promise((res, rej) => {
+    const r = fn(db.transaction('models', mode).objectStore('models'));
+    r.onsuccess = () => res(r.result);
+    r.onerror = () => rej(r.error);
+  });
+}
+const idbAll = () => idbReq('readonly', (s) => s.getAll());
+const idbGet = (id) => idbReq('readonly', (s) => s.get(id));
+const idbPut = (rec) => idbReq('readwrite', (s) => s.put(rec));
+const idbDel = (id) => idbReq('readwrite', (s) => s.delete(id));
+
+async function saveToHistory(file) {
+  currentId = file.name + '|' + file.size;
+  try {
+    await idbPut({ id: currentId, name: file.name, size: file.size, blob: file, openedAt: Date.now() });
+    localStorage.setItem(LAST_KEY, currentId);
+    const all = (await idbAll()).sort((a, b) => b.openedAt - a.openedAt);
+    for (const rec of all.slice(HISTORY_MAX)) await idbDel(rec.id);
+  } catch (e) {
+    console.warn('could not persist model:', e);
+  }
+  renderHistory();
+}
+
+async function renderHistory() {
+  const list = document.getElementById('history-list');
+  const panel = document.getElementById('history');
+  let all = [];
+  try { all = (await idbAll()).sort((a, b) => b.openedAt - a.openedAt); } catch {}
+  panel.style.display = all.length ? 'block' : 'none';
+  list.innerHTML = '';
+  for (const rec of all) {
+    const row = el('div', 'hist-row' + (rec.id === currentId ? ' current' : ''));
+    const name = el('span', 'hist-name', rec.name);
+    name.title = rec.name + ' — ' + new Date(rec.openedAt).toLocaleString();
+    name.addEventListener('click', () => openFromHistory(rec.id));
+    row.appendChild(name);
+    row.appendChild(el('span', 'meta', Math.max(1, Math.round(rec.size / 1024)) + 'k'));
+    const del = el('button', 'del', '×');
+    del.title = 'remove from history';
+    del.addEventListener('click', async () => { await idbDel(rec.id); renderHistory(); });
+    row.appendChild(del);
+    list.appendChild(row);
+  }
+}
+
+async function openFromHistory(id) {
+  const rec = await idbGet(id);
+  if (!rec || !rec.blob) { // record gone -> drop the dead entry
+    await idbDel(id);
+    renderHistory();
+    return;
+  }
+  try {
+    await loadFile(new File([rec.blob], rec.name));
+  } catch (e) { // stored data unreadable -> prune it
+    console.warn('removing unreadable history entry:', rec.name, e);
+    await idbDel(id);
+    renderHistory();
+  }
+}
+
+async function loadFile(file, save = true) {
   if (!/\.(glb|gltf)$/i.test(file.name)) return;
   if (objectUrl) URL.revokeObjectURL(objectUrl);
   objectUrl = URL.createObjectURL(file);
@@ -215,6 +313,8 @@ async function loadFile(file) {
   hint.classList.add('hidden');
   document.title = file.name;
   updateHud();
+  if (save) await saveToHistory(file);
+  else { currentId = file.name + '|' + file.size; renderHistory(); }
 }
 
 function playClip(i) {
@@ -458,7 +558,7 @@ window.addEventListener('drop', (e) => {
   const file = e.dataTransfer.files[0];
   if (file) loadFile(file);
 });
-window.addEventListener('click', () => { if (!root) pick(); });
+window.addEventListener('click', (e) => { if (!root && e.target === renderer.domElement) pick(); });
 function pick() {
   const input = document.createElement('input');
   input.type = 'file';
@@ -474,6 +574,20 @@ renderer.setAnimationLoop(() => {
   controls.update();
   renderer.render(scene, camera);
 });
+
+// ---------- startup: restore last model + history ----------
+try {
+  db = await openDb();
+  const lastId = localStorage.getItem(LAST_KEY);
+  if (lastId) {
+    const rec = await idbGet(lastId);
+    if (rec && rec.blob) await loadFile(new File([rec.blob], rec.name), false);
+    else localStorage.removeItem(LAST_KEY);
+  }
+  await renderHistory();
+} catch (e) {
+  console.warn('persistence unavailable:', e);
+}
 </script>
 </body>
 </html>
