@@ -50,6 +50,10 @@
   .row.selected { background: #2a4a2a; }
   .row .name { cursor: pointer; overflow: hidden; text-overflow: ellipsis; }
   .row .name:hover { color: #fff; }
+  /* hovering a truncated name reveals it in full (row scrolls instead of ellipsis) */
+  .row .name:hover, .mat-row .mat-name:hover, .hist-row .hist-name:hover {
+    flex: none; overflow: visible;
+  }
   .row .meta { color: #777; font-size: 10px; }
   .caret { width: 12px; color: #777; cursor: pointer; flex: none; text-align: center; }
   .eye, .solo {
