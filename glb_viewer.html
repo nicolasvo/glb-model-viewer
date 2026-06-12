@@ -1,0 +1,471 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>3D Model Viewer</title>
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://cdn.jsdelivr.net/npm/three@0.165.0/build/three.module.js",
+    "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.165.0/examples/jsm/"
+  }
+}
+</script>
+<style>
+  html, body { margin: 0; height: 100%; background: #222; overflow: hidden; }
+  canvas { display: block; }
+  .panel {
+    background: rgba(0,0,0,.65); color: #ddd; border-radius: 6px;
+    font: 12px/1.6 monospace;
+  }
+  #hud {
+    position: fixed; top: 10px; left: 10px; color: #0f0; padding: 8px 10px;
+    white-space: pre; cursor: text; user-select: text; -webkit-user-select: text;
+  }
+  #drop-hint {
+    position: fixed; inset: 0; display: flex; align-items: center; justify-content: center;
+    color: #aaa; font: 18px sans-serif; pointer-events: none;
+  }
+  #drop-hint.hidden { display: none; }
+  body.dragover canvas { outline: 3px dashed #0f0; outline-offset: -3px; }
+  #anim-bar { position: fixed; bottom: 10px; left: 10px; display: none; padding: 6px; }
+  #anim-bar select, #anim-bar button, #side button {
+    background: #111; color: #0f0; border: 1px solid #0f0;
+    border-radius: 4px; padding: 3px 8px; font: 11px monospace; cursor: pointer;
+  }
+  /* --- side inspector --- */
+  #side-toggle {
+    position: fixed; top: 10px; right: 10px; display: none; z-index: 3;
+    background: rgba(0,0,0,.65); color: #ddd; border: 1px solid #555;
+    border-radius: 4px; padding: 4px 10px; font: 12px monospace; cursor: pointer;
+  }
+  #side {
+    position: fixed; top: 0; right: 0; bottom: 0; width: 360px; display: none; z-index: 2;
+    overflow: auto; background: rgba(20,20,20,.94); color: #ddd;
+    font: 12px/1.8 monospace; padding: 40px 12px 20px; box-sizing: border-box;
+    border-left: 1px solid #444;
+  }
+  #side h3 { margin: 14px 0 4px; font-size: 11px; color: #888; text-transform: uppercase; letter-spacing: 1px; }
+  .row { display: flex; align-items: center; gap: 5px; white-space: nowrap; padding: 0 2px; border-radius: 3px; }
+  .row.selected { background: #2a4a2a; }
+  .row .name { cursor: pointer; overflow: hidden; text-overflow: ellipsis; }
+  .row .name:hover { color: #fff; }
+  .row .meta { color: #777; font-size: 10px; }
+  .caret { width: 12px; color: #777; cursor: pointer; flex: none; text-align: center; }
+  .eye, .solo {
+    background: none; border: none; color: #888; cursor: pointer; font: 11px monospace;
+    padding: 0 2px; flex: none;
+  }
+  .eye.off { color: #444; }
+  .solo.on { color: #f0f; }
+  .eye:hover, .solo:hover { color: #fff; }
+  .tag { font-size: 9px; border-radius: 3px; padding: 0 4px; flex: none; }
+  .tag.node { background: #4a3a6a; color: #cbb6ff; }
+  .tag.mesh { background: #2d5a3d; color: #a4e7bc; }
+  .tag.bone { background: #5a2d4a; color: #e7a4cf; }
+  .kids { margin-left: 14px; }
+  .detail { margin-left: 30px; color: #8a8; white-space: pre; font-size: 11px; user-select: text; -webkit-user-select: text; }
+  /* materials */
+  .mat-row { display: flex; align-items: center; gap: 6px; margin: 2px 0; }
+  .mat-row input[type=color] {
+    width: 26px; height: 22px; border: 1px solid #555; border-radius: 3px;
+    background: none; padding: 0; cursor: pointer; flex: none;
+  }
+  .mat-row input.hex {
+    width: 70px; background: #111; color: #ddd; border: 1px solid #555;
+    border-radius: 3px; font: 11px monospace; padding: 2px 4px;
+  }
+  .mat-row .mat-name { cursor: pointer; overflow: hidden; text-overflow: ellipsis; }
+  .mat-row .mat-name:hover { color: #fff; }
+  .mat-row .drop { background: none; border: none; cursor: pointer; font-size: 12px; padding: 0; }
+</style>
+</head>
+<body>
+<div id="hud" class="panel"></div>
+<div id="drop-hint">drop a .glb / .gltf file here</div>
+<div id="anim-bar" class="panel">
+  <select id="anim-select"></select>
+  <button id="anim-play">replay</button>
+</div>
+<button id="side-toggle">inspector ▸</button>
+<div id="side"></div>
+
+<script type="module">
+import * as THREE from 'three';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
+
+const hud = document.getElementById('hud');
+const hint = document.getElementById('drop-hint');
+const animBar = document.getElementById('anim-bar');
+const animSelect = document.getElementById('anim-select');
+const side = document.getElementById('side');
+const sideToggle = document.getElementById('side-toggle');
+
+// ---------- renderer / scene ----------
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setPixelRatio(window.devicePixelRatio);
+renderer.setSize(innerWidth, innerHeight);
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+document.body.appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x222222);
+scene.environment = new THREE.PMREMGenerator(renderer)
+  .fromScene(new RoomEnvironment(), 0.04).texture;
+
+const camera = new THREE.PerspectiveCamera(30, innerWidth / innerHeight, 0.01, 1000);
+camera.position.set(2, 1.5, 3);
+const controls = new OrbitControls(camera, renderer.domElement);
+controls.enableDamping = true;
+controls.addEventListener('change', updateHud);
+
+scene.add(new THREE.HemisphereLight(0xffffff, 0x444444, 0.6));
+
+window.addEventListener('resize', () => {
+  camera.aspect = innerWidth / innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight);
+});
+
+// ---------- HUD (Godot-compatible camera info) ----------
+function updateHud() {
+  const t = controls.target;
+  const radius = camera.position.distanceTo(t);
+  const theta = controls.getAzimuthalAngle();
+  const phi = controls.getPolarAngle();
+  const deg = (r) => (r * 180 / Math.PI).toFixed(1);
+  const p = camera.position;
+  const v3 = (v) => `new Vector3(${v.x.toFixed(3)}f, ${v.y.toFixed(3)}f, ${v.z.toFixed(3)}f)`;
+  hud.textContent =
+    `camera-orbit: ${deg(theta)}deg ${deg(phi)}deg ${radius.toFixed(3)}m\n` +
+    `target: ${t.x.toFixed(3)} ${t.y.toFixed(3)} ${t.z.toFixed(3)}\n` +
+    `fov: ${camera.fov.toFixed(1)}deg\n` +
+    `\n// Godot (C#)\n` +
+    `camera.Position = ${v3(p)};\n` +
+    `camera.LookAt(${v3(t)}, Vector3.Up);\n` +
+    `camera.Fov = ${camera.fov.toFixed(1)}f;`;
+}
+updateHud();
+
+// Trackpad pinch (ctrl+wheel) -> optical fov zoom; orbit coordinates untouched.
+window.addEventListener('wheel', (e) => {
+  if (!e.ctrlKey) return;
+  e.preventDefault();
+  e.stopPropagation();
+  camera.fov = Math.min(90, Math.max(2, camera.fov * (1 + e.deltaY * 0.01)));
+  camera.updateProjectionMatrix();
+  updateHud();
+}, { passive: false, capture: true });
+
+// ---------- model state ----------
+let root = null;            // loaded gltf scene
+let mixer = null;
+let clips = [];
+let soloObj = null;
+const baseVisible = new Map();   // object -> user-chosen visibility (eye toggles)
+const rowByObject = new Map();   // object -> tree row element
+let selectedRow = null;
+let objectUrl = null;
+const loader = new GLTFLoader();
+
+async function loadFile(file) {
+  if (!/\.(glb|gltf)$/i.test(file.name)) return;
+  if (objectUrl) URL.revokeObjectURL(objectUrl);
+  objectUrl = URL.createObjectURL(file);
+  const gltf = await loader.loadAsync(objectUrl);
+
+  if (root) scene.remove(root);
+  root = gltf.scene;
+  scene.add(root);
+  soloObj = null;
+  baseVisible.clear();
+  rowByObject.clear();
+  selectedRow = null;
+
+  // frame camera on the model
+  const box = new THREE.Box3().setFromObject(root);
+  const size = box.getSize(new THREE.Vector3()).length();
+  const center = box.getCenter(new THREE.Vector3());
+  controls.target.copy(center);
+  camera.position.copy(center).add(new THREE.Vector3(0.6, 0.4, 1).normalize().multiplyScalar(size * 1.4));
+  camera.near = size / 1000;
+  camera.far = size * 100;
+  camera.updateProjectionMatrix();
+  controls.update();
+
+  // animations
+  clips = gltf.animations || [];
+  mixer = clips.length ? new THREE.AnimationMixer(root) : null;
+  animBar.style.display = clips.length ? 'block' : 'none';
+  animSelect.innerHTML = '';
+  clips.forEach((c, i) => {
+    const opt = document.createElement('option');
+    opt.value = i;
+    opt.textContent = c.name || 'animation ' + i;
+    animSelect.appendChild(opt);
+  });
+  if (clips.length) playClip(0);
+
+  buildInspector(file.name);
+  sideToggle.style.display = 'block';
+  setSideOpen(true);
+  hint.classList.add('hidden');
+  document.title = file.name;
+  updateHud();
+}
+
+function playClip(i) {
+  if (!mixer) return;
+  mixer.stopAllAction();
+  mixer.clipAction(clips[i]).reset().play();
+}
+animSelect.addEventListener('change', () => playClip(+animSelect.value));
+document.getElementById('anim-play').addEventListener('click', () => playClip(+animSelect.value));
+
+// ---------- visibility / solo ----------
+function isUnder(obj, ancestor) {
+  for (let o = obj; o; o = o.parent) if (o === ancestor) return true;
+  return false;
+}
+function applyVisibility() {
+  if (!root) return;
+  root.traverse((o) => { o.visible = baseVisible.get(o) ?? true; });
+  if (soloObj) {
+    root.traverse((o) => {
+      if (o.isMesh && !isUnder(o, soloObj)) o.visible = false;
+    });
+  }
+}
+
+// ---------- selection / highlight ----------
+function flashObject(target) {
+  const mats = new Set();
+  target.traverse((o) => {
+    if (o.isMesh) (Array.isArray(o.material) ? o.material : [o.material]).forEach((m) => mats.add(m));
+  });
+  for (const m of mats) {
+    if (!m.emissive) continue;
+    const orig = m.emissive.clone();
+    m.emissive.set(0xff00ff);
+    setTimeout(() => m.emissive.copy(orig), 700);
+  }
+}
+function flashMaterial(m) {
+  if (!m.emissive) return;
+  const orig = m.emissive.clone();
+  m.emissive.set(0xff00ff);
+  setTimeout(() => m.emissive.copy(orig), 700);
+}
+function selectObject(obj) {
+  const row = rowByObject.get(obj);
+  if (selectedRow) selectedRow.classList.remove('selected');
+  selectedRow = row || null;
+  if (row) {
+    row.classList.add('selected');
+    row.scrollIntoView({ block: 'nearest' });
+  }
+  flashObject(obj);
+}
+
+// click a part in the viewport to select it in the tree
+const raycaster = new THREE.Raycaster();
+let downPos = null;
+renderer.domElement.addEventListener('pointerdown', (e) => { downPos = [e.clientX, e.clientY]; });
+renderer.domElement.addEventListener('pointerup', (e) => {
+  if (!downPos || !root) return;
+  const moved = Math.hypot(e.clientX - downPos[0], e.clientY - downPos[1]);
+  downPos = null;
+  if (moved > 4) return; // it was a drag, not a click
+  const ndc = new THREE.Vector2((e.clientX / innerWidth) * 2 - 1, -(e.clientY / innerHeight) * 2 + 1);
+  raycaster.setFromCamera(ndc, camera);
+  const hit = raycaster.intersectObjects(root.children, true).find((h) => h.object.visible);
+  if (hit) selectObject(hit.object);
+});
+
+// ---------- inspector panel ----------
+function el(tag, cls, text) {
+  const e = document.createElement(tag);
+  if (cls) e.className = cls;
+  if (text != null) e.textContent = text;
+  return e;
+}
+const fmtV3 = (v) => `(${v.x.toFixed(3)}, ${v.y.toFixed(3)}, ${v.z.toFixed(3)})`;
+
+function buildPartRow(obj, container) {
+  const row = el('div', 'row');
+  rowByObject.set(obj, row);
+
+  const kids = el('div', 'kids');
+  const caret = el('span', 'caret', obj.children.length ? '▾' : '');
+  caret.addEventListener('click', () => {
+    const open = kids.style.display !== 'none';
+    kids.style.display = open ? 'none' : 'block';
+    caret.textContent = open ? '▸' : '▾';
+  });
+  row.appendChild(caret);
+
+  const eye = el('button', 'eye', '👁');
+  eye.title = 'show / hide';
+  eye.addEventListener('click', () => {
+    const v = !(baseVisible.get(obj) ?? true);
+    baseVisible.set(obj, v);
+    eye.classList.toggle('off', !v);
+    applyVisibility();
+  });
+  row.appendChild(eye);
+
+  const kind = obj.isBone ? 'bone' : obj.isMesh ? 'mesh' : 'node';
+  row.appendChild(el('span', 'tag ' + kind, kind));
+
+  const name = el('span', 'name', obj.name || '(unnamed)');
+  row.appendChild(name);
+
+  const solo = el('button', 'solo', 'solo');
+  solo.title = 'view this part alone';
+  solo.addEventListener('click', () => {
+    soloObj = soloObj === obj ? null : obj;
+    side.querySelectorAll('.solo.on').forEach((b) => b.classList.remove('on'));
+    if (soloObj) solo.classList.add('on');
+    applyVisibility();
+  });
+  row.appendChild(solo);
+
+  if (obj.isMesh) {
+    const g = obj.geometry;
+    const verts = g.attributes.position ? g.attributes.position.count : 0;
+    const tris = Math.floor((g.index ? g.index.count : verts) / 3);
+    row.appendChild(el('span', 'meta', `${verts}v ${tris}t`));
+  }
+
+  const detail = el('div', 'detail');
+  detail.style.display = 'none';
+  name.addEventListener('click', () => {
+    selectObject(obj);
+    detail.textContent =
+      `t ${fmtV3(obj.position)}\n` +
+      `r (${obj.quaternion.x.toFixed(4)}, ${obj.quaternion.y.toFixed(4)}, ${obj.quaternion.z.toFixed(4)}, ${obj.quaternion.w.toFixed(4)})\n` +
+      `s ${fmtV3(obj.scale)}`;
+    detail.style.display = detail.style.display === 'none' ? 'block' : 'none';
+  });
+
+  container.appendChild(row);
+  container.appendChild(detail);
+  container.appendChild(kids);
+  for (const c of obj.children) buildPartRow(c, kids);
+}
+
+function buildMaterialRow(mat, container) {
+  const row = el('div', 'mat-row');
+
+  const swatch = document.createElement('input');
+  swatch.type = 'color';
+  const hex = document.createElement('input');
+  hex.className = 'hex';
+  const sync = () => {
+    const h = '#' + mat.color.getHexString();
+    swatch.value = h;
+    hex.value = h;
+  };
+  if (mat.color) sync(); else { swatch.disabled = true; hex.disabled = true; hex.value = 'n/a'; }
+
+  swatch.addEventListener('input', () => { mat.color.set(swatch.value); hex.value = swatch.value; });
+  hex.addEventListener('change', () => {
+    const v = hex.value.trim().replace(/^([0-9a-f]{6})$/i, '#$1');
+    if (/^#[0-9a-f]{6}$/i.test(v)) { mat.color.set(v); sync(); }
+    else sync(); // invalid paste -> revert
+  });
+  row.appendChild(swatch);
+  row.appendChild(hex);
+
+  // screen eyedropper (Chrome/Edge): pick a color from anywhere, incl. the model
+  if (window.EyeDropper && mat.color) {
+    const drop = el('button', 'drop', '💧');
+    drop.title = 'pick color from screen';
+    drop.addEventListener('click', async () => {
+      try {
+        const r = await new EyeDropper().open();
+        mat.color.set(r.sRGBHex);
+        sync();
+      } catch {} // user cancelled
+    });
+    row.appendChild(drop);
+  }
+
+  const name = el('span', 'mat-name', mat.name || '(unnamed material)');
+  name.title = 'click to flash this material in the viewport';
+  name.addEventListener('click', () => flashMaterial(mat));
+  row.appendChild(name);
+
+  if (mat.map) row.appendChild(el('span', 'meta', 'textured'));
+  container.appendChild(row);
+}
+
+function buildInspector(filename) {
+  side.innerHTML = '';
+
+  side.appendChild(el('h3', null, 'Parts — ' + filename));
+  const showAll = el('button', null, 'show all / un-solo');
+  showAll.addEventListener('click', () => {
+    soloObj = null;
+    baseVisible.clear();
+    side.querySelectorAll('.eye.off').forEach((b) => b.classList.remove('off'));
+    side.querySelectorAll('.solo.on').forEach((b) => b.classList.remove('on'));
+    applyVisibility();
+  });
+  side.appendChild(showAll);
+  const tree = el('div');
+  for (const c of root.children) buildPartRow(c, tree);
+  side.appendChild(tree);
+
+  side.appendChild(el('h3', null, 'Materials'));
+  const seen = new Set();
+  const matBox = el('div');
+  root.traverse((o) => {
+    if (!o.isMesh) return;
+    for (const m of Array.isArray(o.material) ? o.material : [o.material]) {
+      if (seen.has(m.uuid)) continue;
+      seen.add(m.uuid);
+      buildMaterialRow(m, matBox);
+    }
+  });
+  side.appendChild(matBox);
+}
+
+let sideOpen = false;
+function setSideOpen(open) {
+  sideOpen = open;
+  side.style.display = open ? 'block' : 'none';
+  sideToggle.textContent = open ? 'inspector ◂' : 'inspector ▸';
+}
+sideToggle.addEventListener('click', () => setSideOpen(!sideOpen));
+
+// ---------- file input ----------
+window.addEventListener('dragover', (e) => { e.preventDefault(); document.body.classList.add('dragover'); });
+window.addEventListener('dragleave', () => document.body.classList.remove('dragover'));
+window.addEventListener('drop', (e) => {
+  e.preventDefault();
+  document.body.classList.remove('dragover');
+  const file = e.dataTransfer.files[0];
+  if (file) loadFile(file);
+});
+window.addEventListener('click', () => { if (!root) pick(); });
+function pick() {
+  const input = document.createElement('input');
+  input.type = 'file';
+  input.accept = '.glb,.gltf';
+  input.onchange = () => input.files[0] && loadFile(input.files[0]);
+  input.click();
+}
+
+// ---------- render loop ----------
+const clock = new THREE.Clock();
+renderer.setAnimationLoop(() => {
+  if (mixer) mixer.update(clock.getDelta());
+  controls.update();
+  renderer.render(scene, camera);
+});
+</script>
+</body>
+</html>
