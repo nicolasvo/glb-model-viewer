@@ -34,10 +34,15 @@
     border-radius: 4px; padding: 3px 8px; font: 11px monospace; cursor: pointer;
   }
   /* --- side inspector --- */
-  #side-toggle {
+  #side-toggle, #reset-view {
     position: fixed; top: 10px; right: 10px; display: none; z-index: 3;
     background: rgba(0,0,0,.65); color: #ddd; border: 1px solid #555;
     border-radius: 4px; padding: 4px 10px; font: 12px monospace; cursor: pointer;
+  }
+  #reset-view { right: 122px; }
+  #help {
+    position: fixed; bottom: 10px; left: 50%; transform: translateX(-50%);
+    padding: 5px 10px; color: #888; display: none;
   }
   #side {
     position: fixed; top: 0; right: 0; bottom: 0; width: 360px; display: none; z-index: 2;
@@ -105,6 +110,8 @@
   <button id="anim-play">replay</button>
 </div>
 <button id="side-toggle">inspector ▸</button>
+<button id="reset-view">reset view</button>
+<div id="help" class="panel">drag rotate · ⇧drag move · ⌥drag tilt · scroll zoom · pinch fov</div>
 <div id="side"></div>
 <div id="history" class="panel">
   <div id="history-title">history</div>
@@ -140,6 +147,8 @@ const camera = new THREE.PerspectiveCamera(30, innerWidth / innerHeight, 0.01, 1
 camera.position.set(2, 1.5, 3);
 const controls = new OrbitControls(camera, renderer.domElement);
 controls.enableDamping = true;
+controls.enablePan = true;            // shift+drag (or right-drag) moves in the view plane
+controls.screenSpacePanning = true;
 controls.addEventListener('change', updateHud);
 
 scene.add(new THREE.HemisphereLight(0xffffff, 0x444444, 0.6));
@@ -159,7 +168,7 @@ function updateHud() {
   const deg = (r) => (r * 180 / Math.PI).toFixed(1);
   const p = camera.position;
   const v3 = (v) => `new Vector3(${v.x.toFixed(3)}f, ${v.y.toFixed(3)}f, ${v.z.toFixed(3)}f)`;
-  hud.textContent =
+  let text =
     `camera-orbit: ${deg(theta)}deg ${deg(phi)}deg ${radius.toFixed(3)}m\n` +
     `target: ${t.x.toFixed(3)} ${t.y.toFixed(3)} ${t.z.toFixed(3)}\n` +
     `fov: ${camera.fov.toFixed(1)}deg\n` +
@@ -167,8 +176,18 @@ function updateHud() {
     `camera.Position = ${v3(p)};\n` +
     `camera.LookAt(${v3(t)}, Vector3.Up);\n` +
     `camera.Fov = ${camera.fov.toFixed(1)}f;`;
+  // alt+drag tilt rotates the MODEL, not the camera — emit it too, otherwise
+  // the pose can't be reproduced from the camera coordinates alone.
+  if (root && (root.quaternion.angleTo(initState.rootQuat) > 1e-4 ||
+               root.position.distanceTo(initState.rootPos) > 1e-5)) {
+    const q = root.quaternion;
+    text +=
+      `\n\n// model tilt (⌥drag) — apply to the model node:\n` +
+      `model.Position = ${v3(root.position)};\n` +
+      `model.Quaternion = new Quaternion(${q.x.toFixed(4)}f, ${q.y.toFixed(4)}f, ${q.z.toFixed(4)}f, ${q.w.toFixed(4)}f);`;
+  }
+  hud.textContent = text;
 }
-updateHud();
 
 // Trackpad pinch (ctrl+wheel) -> optical fov zoom; orbit coordinates untouched.
 window.addEventListener('wheel', (e) => {
@@ -190,6 +209,7 @@ const rowByObject = new Map();   // object -> tree row element
 let selectedRow = null;
 let objectUrl = null;
 const loader = new GLTFLoader();
+updateHud(); // initial HUD render — must run after the model state above is declared
 
 // ---------- persistence: survive refresh + history (IndexedDB) ----------
 // A page can't re-read files from disk by path after a refresh (browser
@@ -311,8 +331,11 @@ async function loadFile(file, save = true) {
   });
   if (clips.length) playClip(0);
 
+  captureInitState();
   buildInspector(file.name);
   sideToggle.style.display = 'block';
+  document.getElementById('reset-view').style.display = 'block';
+  document.getElementById('help').style.display = 'block';
   setSideOpen(true);
   hint.classList.add('hidden');
   document.title = file.name;
@@ -377,6 +400,52 @@ function selectObject(obj) {
     row.scrollIntoView({ block: 'nearest' });
   }
 }
+
+// ---------- tilt (alt+drag rolls the model around the view axis) ----------
+let tilting = false;
+let tiltLastX = 0;
+renderer.domElement.addEventListener('pointerdown', (e) => {
+  if (e.altKey && root) {
+    tilting = true;
+    tiltLastX = e.clientX;
+    controls.enabled = false;
+  }
+});
+window.addEventListener('pointermove', (e) => {
+  if (!tilting || !root) return;
+  const angle = (e.clientX - tiltLastX) * 0.005;
+  tiltLastX = e.clientX;
+  const axis = camera.getWorldDirection(new THREE.Vector3());
+  // rotate around the axis through the orbit target, not the object origin
+  root.position.sub(controls.target).applyAxisAngle(axis, angle).add(controls.target);
+  root.rotateOnWorldAxis(axis, angle);
+  updateHud();
+});
+window.addEventListener('pointerup', () => {
+  if (tilting) { tilting = false; controls.enabled = true; }
+});
+
+// ---------- reset view ----------
+const initState = { pos: new THREE.Vector3(), target: new THREE.Vector3(), fov: 30,
+                    rootPos: new THREE.Vector3(), rootQuat: new THREE.Quaternion() };
+function captureInitState() {
+  initState.pos.copy(camera.position);
+  initState.target.copy(controls.target);
+  initState.fov = camera.fov;
+  initState.rootPos.copy(root.position);
+  initState.rootQuat.copy(root.quaternion);
+}
+document.getElementById('reset-view').addEventListener('click', () => {
+  if (!root) return;
+  camera.position.copy(initState.pos);
+  controls.target.copy(initState.target);
+  camera.fov = initState.fov;
+  camera.updateProjectionMatrix();
+  root.position.copy(initState.rootPos);
+  root.quaternion.copy(initState.rootQuat);
+  controls.update();
+  updateHud();
+});
 
 // click a part in the viewport to select it in the tree
 const raycaster = new THREE.Raycaster();
